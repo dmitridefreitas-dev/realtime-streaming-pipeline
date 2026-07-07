@@ -1,0 +1,119 @@
+name: realtime-streaming-pipeline
+
+# Real-Time Media Streaming Analytics Pipeline
+# producer -> kafka (KRaft) -> consumer -> postgres -> api (dashboard)
+#
+# Bring the whole stack up with:  docker compose up --build
+# Then open the dashboard at:     http://localhost:8000
+
+services:
+  # ---------------------------------------------------------------------------
+  # Kafka broker in KRaft mode (no ZooKeeper). Single-node dev cluster.
+  # ---------------------------------------------------------------------------
+  kafka:
+    image: apache/kafka:3.9.0
+    container_name: rsp-kafka
+    ports:
+      - "9092:9092"
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_NUM_PARTITIONS: 3
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list || exit 1"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+      start_period: 20s
+
+  # ---------------------------------------------------------------------------
+  # PostgreSQL sink. init.sql builds the schema on first boot.
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: postgres:16-alpine
+    container_name: rsp-postgres
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-streamscope}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-streamscope}
+      POSTGRES_DB: ${POSTGRES_DB:-streamscope}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./db/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-streamscope} -d ${POSTGRES_DB:-streamscope}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+  # ---------------------------------------------------------------------------
+  # Event producer. Emits synthetic playback events to the Kafka topic.
+  # ---------------------------------------------------------------------------
+  producer:
+    build: ./producer
+    container_name: rsp-producer
+    depends_on:
+      kafka:
+        condition: service_healthy
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_TOPIC: ${KAFKA_TOPIC:-playback-events}
+      EVENTS_PER_SECOND: ${EVENTS_PER_SECOND:-20}
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # Stream consumer. Aggregates events and upserts rollups into Postgres.
+  # ---------------------------------------------------------------------------
+  consumer:
+    build: ./consumer
+    container_name: rsp-consumer
+    depends_on:
+      kafka:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_TOPIC: ${KAFKA_TOPIC:-playback-events}
+      KAFKA_GROUP_ID: ${KAFKA_GROUP_ID:-metrics-consumer}
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_USER: ${POSTGRES_USER:-streamscope}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-streamscope}
+      POSTGRES_DB: ${POSTGRES_DB:-streamscope}
+      FLUSH_INTERVAL_SECONDS: ${FLUSH_INTERVAL_SECONDS:-5}
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------------------
+  # FastAPI service. Serves the live dashboard and JSON metrics endpoints.
+  # ---------------------------------------------------------------------------
+  api:
+    build: ./api
+    container_name: rsp-api
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "8000:8000"
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_USER: ${POSTGRES_USER:-streamscope}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-streamscope}
+      POSTGRES_DB: ${POSTGRES_DB:-streamscope}
+    restart: unless-stopped
+
+volumes:
+  pgdata:

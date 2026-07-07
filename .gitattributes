@@ -1,0 +1,7 @@
+# Normalize line endings to LF for all text files. These files run inside
+# Linux containers, so CRLF must never leak into the repository.
+* text=auto eol=lf
+
+# Binary assets
+*.png binary
+*.pdf binary

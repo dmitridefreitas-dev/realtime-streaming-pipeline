@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>StreamScope - Real-Time Analytics</title>
+<style>
+  :root{
+    --bg:#0b0f1a; --panel:#141a2b; --panel2:#0f1524; --line:#243049;
+    --ink:#e8edf7; --muted:#8b98b5; --accent:#4f8cff; --good:#39d98a;
+    --warn:#ffb454; --bad:#ff5c7c;
+  }
+  *{box-sizing:border-box;}
+  body{margin:0;background:var(--bg);color:var(--ink);
+    font-family:-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;}
+  header{padding:20px 28px;border-bottom:1px solid var(--line);
+    display:flex;align-items:center;justify-content:space-between;
+    background:linear-gradient(180deg,#101627,#0b0f1a);}
+  .brand{display:flex;align-items:center;gap:12px;}
+  .dot{width:11px;height:11px;border-radius:50%;background:var(--good);
+    box-shadow:0 0 10px var(--good);animation:pulse 1.6s infinite;}
+  @keyframes pulse{0%,100%{opacity:1;}50%{opacity:.35;}}
+  h1{font-size:18px;margin:0;letter-spacing:.02em;}
+  h1 span{color:var(--accent);}
+  .sub{color:var(--muted);font-size:12px;margin-top:2px;}
+  .live{font-size:12px;color:var(--muted);}
+  .wrap{padding:22px 28px 60px;max-width:1200px;margin:0 auto;}
+  .cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));
+    gap:14px;margin-bottom:24px;}
+  .card{background:var(--panel);border:1px solid var(--line);border-radius:12px;
+    padding:16px 18px;}
+  .card .k{color:var(--muted);font-size:11px;text-transform:uppercase;
+    letter-spacing:.06em;}
+  .card .v{font-size:26px;font-weight:700;margin-top:6px;}
+  .card .v.good{color:var(--good);} .card .v.warn{color:var(--warn);}
+  .card .v.bad{color:var(--bad);}
+  .grid{display:grid;grid-template-columns:1.4fr 1fr;gap:18px;}
+  @media(max-width:860px){.grid{grid-template-columns:1fr;}}
+  .panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;
+    overflow:hidden;}
+  .panel h2{font-size:13px;margin:0;padding:14px 18px;border-bottom:1px solid var(--line);
+    color:var(--muted);text-transform:uppercase;letter-spacing:.06em;font-weight:600;}
+  table{width:100%;border-collapse:collapse;font-size:13px;}
+  th,td{text-align:left;padding:10px 18px;border-bottom:1px solid var(--panel2);}
+  th{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.05em;}
+  td.num{text-align:right;font-variant-numeric:tabular-nums;}
+  tr:last-child td{border-bottom:none;}
+  .bar{height:6px;border-radius:4px;background:var(--panel2);overflow:hidden;}
+  .bar > i{display:block;height:100%;background:var(--accent);}
+  .pill{padding:2px 8px;border-radius:999px;font-size:11px;font-weight:600;}
+  .pill.g{background:rgba(57,217,138,.14);color:var(--good);}
+  .pill.w{background:rgba(255,180,84,.14);color:var(--warn);}
+  .pill.b{background:rgba(255,92,124,.16);color:var(--bad);}
+  footer{color:var(--muted);font-size:11px;margin-top:26px;text-align:center;}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <div class="dot"></div>
+    <div>
+      <h1>Stream<span>Scope</span></h1>
+      <div class="sub">Real-time media playback analytics</div>
+    </div>
+  </div>
+  <div class="live">refreshing every 2s &middot; <span id="clock">--:--:--</span></div>
+</header>
+
+<div class="wrap">
+  <div class="cards" id="cards"></div>
+  <div class="grid">
+    <div class="panel">
+      <h2>Top content by activity</h2>
+      <table>
+        <thead><tr>
+          <th>Title</th><th class="num">Events</th><th class="num">Plays</th>
+          <th class="num">Completion</th><th class="num">Avg bitrate</th>
+        </tr></thead>
+        <tbody id="content-rows"></tbody>
+      </table>
+    </div>
+    <div class="panel">
+      <h2>Quality by region</h2>
+      <table>
+        <thead><tr>
+          <th>Region</th><th class="num">Events</th><th class="num">Buffer rate</th>
+        </tr></thead>
+        <tbody id="region-rows"></tbody>
+      </table>
+    </div>
+  </div>
+  <footer>StreamScope &middot; Kafka -&gt; Python consumer -&gt; PostgreSQL &middot; served by FastAPI</footer>
+</div>
+
+<script>
+const fmt = n => Number(n || 0).toLocaleString();
+
+function bufferPill(rate){
+  const cls = rate < 2 ? 'g' : rate < 5 ? 'w' : 'b';
+  return `<span class="pill ${cls}">${Number(rate).toFixed(2)}%</span>`;
+}
+
+async function refresh(){
+  try{
+    const [summary, content, regions] = await Promise.all([
+      fetch('/api/summary').then(r=>r.json()),
+      fetch('/api/top-content?limit=10').then(r=>r.json()),
+      fetch('/api/regions').then(r=>r.json()),
+    ]);
+
+    document.getElementById('cards').innerHTML = [
+      ['Total events', fmt(summary.total_events), ''],
+      ['Plays', fmt(summary.total_plays), 'good'],
+      ['Completes', fmt(summary.total_completes), 'good'],
+      ['Buffer events', fmt(summary.total_buffers), 'warn'],
+      ['Errors', fmt(summary.total_errors), 'bad'],
+      ['Titles tracked', fmt(summary.distinct_titles), ''],
+    ].map(([k,v,c])=>`<div class="card"><div class="k">${k}</div>
+      <div class="v ${c}">${v}</div></div>`).join('');
+
+    const maxEvents = Math.max(1, ...content.map(c=>c.total_events));
+    document.getElementById('content-rows').innerHTML = content.map(c=>`
+      <tr>
+        <td>${c.content_title}
+          <div class="bar"><i style="width:${(c.total_events/maxEvents*100).toFixed(0)}%"></i></div>
+        </td>
+        <td class="num">${fmt(c.total_events)}</td>
+        <td class="num">${fmt(c.plays)}</td>
+        <td class="num">${Number(c.completion_pct).toFixed(1)}%</td>
+        <td class="num">${fmt(c.avg_bitrate_kbps)} kbps</td>
+      </tr>`).join('') || '<tr><td colspan="5" style="color:var(--muted)">waiting for events...</td></tr>';
+
+    document.getElementById('region-rows').innerHTML = regions.map(r=>`
+      <tr>
+        <td>${r.region}</td>
+        <td class="num">${fmt(r.total_events)}</td>
+        <td class="num">${bufferPill(r.buffer_rate_pct)}</td>
+      </tr>`).join('') || '<tr><td colspan="3" style="color:var(--muted)">waiting for events...</td></tr>';
+
+    document.getElementById('clock').textContent = new Date().toLocaleTimeString();
+  }catch(e){
+    document.getElementById('clock').textContent = 'reconnecting...';
+  }
+}
+
+refresh();
+setInterval(refresh, 2000);
+</script>
+</body>
+</html>
