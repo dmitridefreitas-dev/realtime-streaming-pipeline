@@ -15,10 +15,14 @@ from datetime import datetime, timezone
 
 from kafka import KafkaProducer
 from kafka.errors import NoBrokersAvailable
+from prometheus_client import Counter, start_http_server
 
 BOOTSTRAP = os.getenv("KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")
 TOPIC = os.getenv("KAFKA_TOPIC", "playback-events")
 EVENTS_PER_SECOND = float(os.getenv("EVENTS_PER_SECOND", "20"))
+PROM_PORT = int(os.getenv("PROM_PORT", "9101"))
+
+M_PRODUCED = Counter("rsp_events_produced_total", "Events produced to Kafka")
 
 # A small catalog of fictional titles so the aggregates read like a real service.
 CATALOG = [
@@ -59,7 +63,9 @@ def connect_producer():
                 value_serializer=lambda v: json.dumps(v).encode("utf-8"),
                 key_serializer=lambda k: k.encode("utf-8"),
                 acks="all",
-                linger_ms=50,
+                linger_ms=50,          # batch window: trade a little latency for throughput
+                batch_size=32 * 1024,  # up to 32 KB per partition batch
+                compression_type="gzip",
                 retries=5,
             )
             print(f"[producer] connected to {BOOTSTRAP}", flush=True)
@@ -92,6 +98,9 @@ def main():
     signal.signal(signal.SIGINT, _stop)
     signal.signal(signal.SIGTERM, _stop)
 
+    start_http_server(PROM_PORT)
+    print(f"[producer] Prometheus metrics on :{PROM_PORT}", flush=True)
+
     producer = connect_producer()
     interval = 1.0 / EVENTS_PER_SECOND if EVENTS_PER_SECOND > 0 else 0.05
     print(
@@ -103,6 +112,7 @@ def main():
     while _running:
         event = make_event()
         producer.send(TOPIC, key=event["content_id"], value=event)
+        M_PRODUCED.inc()
         sent += 1
         if sent % 100 == 0:
             producer.flush()

@@ -7,5 +7,8 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY producer.py .
 
+# Prometheus metrics endpoint
+EXPOSE 9101
+
 # -u keeps stdout unbuffered so logs stream in `docker compose logs`.
 CMD ["python", "-u", "producer.py"]

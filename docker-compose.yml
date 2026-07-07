@@ -1,27 +1,33 @@
 name: realtime-streaming-pipeline
 
-# Real-Time Media Streaming Analytics Pipeline
-# producer -> kafka (KRaft) -> consumer -> postgres -> api (dashboard)
+# Real-Time Media Streaming Analytics Pipeline (v2)
 #
-# Bring the whole stack up with:  docker compose up --build
-# Then open the dashboard at:     http://localhost:8000
+#   producer -> kafka (KRaft) -> consumer group -> postgres -> api -> browser
+#                                                       ^  Redis cache (reads)
+#                                   Prometheus scrapes producer/consumer/api
+#                                   Grafana visualizes Prometheus
+#
+# Start:            docker compose up --build
+# Scale consumers:  docker compose up --build --scale consumer=3
+# Dashboard:        http://localhost:8000
+# Grafana:          http://localhost:3000   (anonymous viewer enabled)
+# Prometheus:       http://localhost:9090
 
 services:
-  # ---------------------------------------------------------------------------
-  # Kafka broker in KRaft mode (no ZooKeeper). Single-node dev cluster.
-  # ---------------------------------------------------------------------------
+  # --------------------------------------------------------------------- Kafka
   kafka:
     image: apache/kafka:3.9.0
     container_name: rsp-kafka
     ports:
-      - "9092:9092"
+      - "9092:9092"      # internal listener (advertised as kafka:9092)
+      - "29092:29092"    # host listener for local tools / benchmark.py
     environment:
       KAFKA_NODE_ID: 1
       KAFKA_PROCESS_ROLES: broker,controller
-      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093
-      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,CONTROLLER://0.0.0.0:9093,EXTERNAL://0.0.0.0:29092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,EXTERNAL://localhost:29092
       KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
-      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,EXTERNAL:PLAINTEXT
       KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
       KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
@@ -36,9 +42,7 @@ services:
       retries: 12
       start_period: 20s
 
-  # ---------------------------------------------------------------------------
-  # PostgreSQL sink. init.sql builds the schema on first boot.
-  # ---------------------------------------------------------------------------
+  # ------------------------------------------------------------------ Postgres
   postgres:
     image: postgres:16-alpine
     container_name: rsp-postgres
@@ -58,9 +62,19 @@ services:
       retries: 12
       start_period: 10s
 
-  # ---------------------------------------------------------------------------
-  # Event producer. Emits synthetic playback events to the Kafka topic.
-  # ---------------------------------------------------------------------------
+  # --------------------------------------------------------------------- Redis
+  redis:
+    image: redis:7-alpine
+    container_name: rsp-redis
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # ------------------------------------------------------------------ Producer
   producer:
     build: ./producer
     container_name: rsp-producer
@@ -71,14 +85,15 @@ services:
       KAFKA_BOOTSTRAP_SERVERS: kafka:9092
       KAFKA_TOPIC: ${KAFKA_TOPIC:-playback-events}
       EVENTS_PER_SECOND: ${EVENTS_PER_SECOND:-20}
+      PROM_PORT: 9101
     restart: unless-stopped
 
-  # ---------------------------------------------------------------------------
-  # Stream consumer. Aggregates events and upserts rollups into Postgres.
-  # ---------------------------------------------------------------------------
+  # ------------------------------------------------------------------ Consumer
+  # No container_name and no fixed host port, so it can scale:
+  #   docker compose up --scale consumer=3
+  # All replicas share group id `metrics-consumer` and split the 3 partitions.
   consumer:
     build: ./consumer
-    container_name: rsp-consumer
     depends_on:
       kafka:
         condition: service_healthy
@@ -94,16 +109,18 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-streamscope}
       POSTGRES_DB: ${POSTGRES_DB:-streamscope}
       FLUSH_INTERVAL_SECONDS: ${FLUSH_INTERVAL_SECONDS:-5}
+      WINDOW_SECONDS: ${WINDOW_SECONDS:-60}
+      PROM_PORT: 9100
     restart: unless-stopped
 
-  # ---------------------------------------------------------------------------
-  # FastAPI service. Serves the live dashboard and JSON metrics endpoints.
-  # ---------------------------------------------------------------------------
+  # ----------------------------------------------------------------------- API
   api:
     build: ./api
     container_name: rsp-api
     depends_on:
       postgres:
+        condition: service_healthy
+      redis:
         condition: service_healthy
     ports:
       - "8000:8000"
@@ -113,6 +130,37 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-streamscope}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-streamscope}
       POSTGRES_DB: ${POSTGRES_DB:-streamscope}
+      REDIS_HOST: redis
+      WINDOW_SECONDS: ${WINDOW_SECONDS:-60}
+      CACHE_TTL_SECONDS: ${CACHE_TTL_SECONDS:-2}
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------- Prometheus
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    container_name: rsp-prometheus
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    restart: unless-stopped
+
+  # ------------------------------------------------------------------- Grafana
+  grafana:
+    image: grafana/grafana:11.4.0
+    container_name: rsp-grafana
+    ports:
+      - "3000:3000"
+    depends_on:
+      - prometheus
+    environment:
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-admin}
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_USERS_DEFAULT_THEME: dark
+    volumes:
+      - ./monitoring/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./monitoring/grafana/dashboards:/var/lib/grafana/dashboards:ro
     restart: unless-stopped
 
 volumes:

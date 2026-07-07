@@ -7,4 +7,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 COPY consumer.py .
 
+# Prometheus metrics endpoint
+EXPOSE 9100
+
 CMD ["python", "-u", "consumer.py"]

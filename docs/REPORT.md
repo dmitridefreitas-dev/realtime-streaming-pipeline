@@ -2,7 +2,7 @@
 
 **Author:** Dmitri De Freitas
 **Field:** Streaming Data Engineering
-**Stack:** Apache Kafka, Python, PostgreSQL, FastAPI, Docker Compose
+**Stack:** Apache Kafka, Python, PostgreSQL, Redis, FastAPI, Prometheus, Grafana, Docker Compose
 
 ---
 
@@ -11,146 +11,147 @@
 Modern streaming platforms emit a continuous firehose of playback telemetry:
 every play, pause, seek, rebuffer, and error from every client device. To keep a
 service healthy and to inform product and content decisions, that raw event
-stream has to be ingested, aggregated, and surfaced as metrics in near real
-time.
+stream has to be ingested, aggregated with correct time semantics, and surfaced
+as metrics in near real time - and the system has to prove its own performance.
 
 This project builds an end-to-end pipeline that reproduces that shape at a
 laptop scale. It generates a synthetic playback-event stream, moves it through a
-Kafka topic, aggregates it in a stream consumer, persists rollups to PostgreSQL,
-and serves a live dashboard. The whole system starts with one command and
-requires no manual setup beyond Docker.
+Kafka topic, aggregates it with event-time windowing in a scalable consumer
+group, persists rollups to PostgreSQL behind a Redis cache, and serves both a
+live dashboard and a Prometheus/Grafana observability stack. The whole system
+starts with one command.
 
 ## 2. Goals
 
 - Model an event-driven architecture with a clean producer/broker/consumer split.
-- Perform continuous aggregation, not batch recomputation.
-- Persist to a serving store that a downstream API can query cheaply.
-- Package every component as a container and orchestrate the whole thing with
-  Docker Compose, including correct startup ordering.
-- Provide a live, visual dashboard suitable for a demo.
+- Aggregate on event time (not arrival time), with tumbling windows.
+- Guarantee effectively exactly-once ingestion under at-least-once delivery.
+- Measure and expose the pipeline's own latency and throughput.
+- Scale the consumer horizontally as a Kafka consumer group.
+- Package every component as a container and orchestrate the whole thing.
 
 ## 3. Architecture
 
 ```
- producer  ->  Kafka (KRaft)  ->  consumer  ->  PostgreSQL  ->  FastAPI  ->  browser
- 20 evt/s      playback-events    5s flush      raw + rollups    :8000       live UI
+ producer -> Kafka (KRaft) -> consumer GROUP -> PostgreSQL -> FastAPI -> browser
+                                   |               ^  Redis cache (hot reads)
+              Prometheus scrapes producer/consumer/api  ->  Grafana dashboards
 ```
 
-The system is five containers:
-
-1. **Producer** - a Python service that emits synthetic playback events
-   (play, pause, resume, seek, buffer, complete, error) as JSON, keyed by
-   `content_id` so all events for a title map to the same Kafka partition.
-2. **Kafka** - a single-node broker running in KRaft mode (no ZooKeeper) with a
-   three-partition `playback-events` topic.
-3. **Consumer** - a Python service that polls the topic, accumulates counters in
-   memory, and flushes rollups to Postgres on a fixed interval.
-4. **PostgreSQL** - the serving store, holding a raw event table and two rollup
-   tables (per title and per region).
-5. **FastAPI** - a serving layer exposing JSON metrics endpoints and a live HTML
-   dashboard.
-
-Compose health checks and `depends_on` conditions ensure Kafka and Postgres are
-healthy before the producer, consumer, and API start, which removes the classic
-"application raced the database" startup failure.
+Eight containers: Kafka (KRaft, no ZooKeeper), PostgreSQL, Redis, a synthetic
+event producer, a scalable consumer group, a FastAPI serving layer, Prometheus,
+and Grafana. Compose health checks and `depends_on` conditions ensure Kafka,
+Postgres, and Redis are healthy before the producer, consumer, and API start.
 
 ## 4. Data model
 
-**playback_events_raw** - append-only landing table for every ingested event,
-indexed on `content_id`, `region`, and `event_ts`.
+- **playback_events_raw** - append-only landing table, `UNIQUE(event_id)`.
+- **content_metrics / region_metrics** - additive rollups per title and region.
+- **window_metrics** - event-time tumbling windows (60s), keyed on
+  `window_start`, carrying counts plus a latency sum and count.
+- **pipeline_stats** - per-consumer throughput and p50/p95/p99 latency, keyed on
+  the consumer's hostname so a scaled group reports independently.
 
-**content_metrics** - one row per title with additive counters: total events,
-plays, completes, buffers, errors, and a running bitrate sum (average is derived
-at read time). Primary key `content_id`.
+Rollups keep a running `sum_bitrate` and event count rather than a stored
+average, avoiding the "average of averages" error; means are derived at read
+time.
 
-**region_metrics** - one row per region with total events, buffers, errors, and
-a running bitrate sum. Primary key `region`.
+## 5. Event-time windowing
 
-Keeping a running `sum_bitrate` plus an event count, rather than a stored
-average, avoids the classic "average of averages" error and lets the API compute
-an exact mean with a single division.
+The consumer floors each event's `event_ts` to the start of its 60-second window
+and aggregates per window. Because the upsert is additive and keyed on
+`window_start`, a late or out-of-order event updates its true historical bucket
+rather than the current one. This is the defining difference between event-time
+and processing-time windowing, and it is what production stream processors
+(Flink, Spark Structured Streaming, Kafka Streams) provide through watermarks
+and allowed-lateness. The dashboard renders the recent windows as a throughput
+bar series with an average-latency overlay.
 
-## 5. Aggregation strategy
+## 6. Effectively exactly-once
 
-The consumer uses a buffered, interval-flush loop:
+Kafka gives at-least-once delivery, so duplicates are always possible (consumer
+restart, rebalance, retry). StreamScope makes ingestion effectively exactly-once
+without distributed transactions:
 
-1. `poll()` Kafka for up to 500 records per cycle.
-2. For each event, update in-memory dictionaries keyed by title and region.
-3. Every `FLUSH_INTERVAL_SECONDS`, open one transaction and:
-   - bulk-insert the raw events with `execute_values`, and
-   - upsert both rollup tables with
-     `INSERT ... ON CONFLICT (key) DO UPDATE SET col = table.col + excluded.col`.
-4. Commit, clear the buffers, and repeat.
+1. Raw inserts use `ON CONFLICT (event_id) DO NOTHING` and `RETURNING`, so only
+   genuinely new events come back.
+2. All rollups (content, region, window) are derived ONLY from those newly
+   admitted rows, so a replayed event never double-counts.
+3. Kafka offsets are committed manually, and only AFTER the Postgres transaction
+   commits. A crash between the two replays the batch, which the UNIQUE
+   constraint then de-duplicates.
 
-This is deliberately additive. Reads never re-scan the raw table; the rollup
-tables always hold the current running total, so dashboard queries are
-proportional to the number of titles and regions, not to the number of events
-ingested.
+This is simpler and more robust than XA-style two-phase commit and survives
+consumer crashes and rebalances.
 
-## 6. Serving layer
+## 7. Latency and throughput
 
-FastAPI exposes:
+Every event carries the timestamp it was produced. On consume, the consumer
+computes produce-to-consume latency, feeds a bounded reservoir of recent
+samples, and publishes p50/p95/p99 plus throughput every flush. These land in
+`pipeline_stats` (for the dashboard) and in a Prometheus histogram (for Grafana).
+The dashboard's "pipeline performance" strip and the Grafana latency panel both
+read from this instrumentation, so every performance claim is measured, not
+assumed.
 
-- `GET /health` - liveness plus a Postgres reachability probe.
-- `GET /api/summary` - global counters.
-- `GET /api/top-content?limit=N` - top titles by activity, with completion
-  percentage and average bitrate computed in SQL.
-- `GET /api/regions` - per-region volume and buffer rate.
-- `GET /` - a single-page dashboard that polls the JSON endpoints every two
-  seconds and renders summary cards, a top-content table, and a per-region
-  quality panel.
+## 8. Horizontal scale-out
 
-## 7. Design decisions and trade-offs
+The consumer is a Kafka consumer group with no fixed container name or host
+port, so `docker compose up --scale consumer=3` launches three replicas that
+split the topic's three partitions. Each reports its own row in `pipeline_stats`;
+the API sums throughput across the group and reports the group-wide latency
+percentiles. Prometheus discovers every replica through DNS service discovery, so
+the observability stack scales with the group automatically.
 
-- **KRaft over ZooKeeper.** Fewer containers, simpler operational surface, and it
-  matches the direction of modern Kafka.
-- **Additive upserts over recompute.** O(titles) reads instead of O(events).
-- **Per-request DB connections in the API.** Simple and correct for demo load; a
-  connection pool is the first thing to add for real throughput.
-- **JSON on the wire.** Human-readable and dependency-free for a demo; a schema
-  registry with Avro or Protobuf would follow in production.
-- **Synthetic producer.** Removes any external dependency so the project is fully
-  reproducible from a single `docker compose up`.
+## 9. Serving layer and caching
 
-## 8. How to run
+FastAPI serves JSON metrics and the dashboard. Two performance choices matter:
+
+- **Connection pooling.** A `ThreadedConnectionPool` replaces the per-request
+  connect/teardown, removing a TCP + auth handshake from every dashboard poll.
+- **Read-through Redis cache.** Hot dashboard queries are cached with a short
+  TTL. The cache is an optimization, not a dependency: if Redis is unreachable
+  the API transparently falls back to Postgres.
+
+Endpoints: `/health`, `/metrics`, `/api/summary`, `/api/top-content`,
+`/api/regions`, `/api/windows` (trend), and `/api/latency` (group percentiles).
+
+## 10. Observability
+
+Prometheus scrapes the producer, every consumer replica, and the API. Metrics
+include events produced/consumed, admitted vs de-duplicated, an end-to-end
+latency histogram, consumer lag, flush duration, and API request latency.
+Grafana ships with a provisioned datasource and a prebuilt dashboard covering
+event rate, latency quantiles, consumer lag, and dedupe count.
+
+## 11. Benchmarking
+
+`scripts/benchmark.py` is a standalone load-test harness. A consumer thread times
+each message end-to-end while the main thread produces at a target (or
+unthrottled) rate against a dedicated topic, then it reports produce and consume
+throughput and p50/p95/p99/max latency. It runs against the host-facing Kafka
+listener so it never disturbs the live pipeline.
+
+## 12. How to run
 
 ```
-docker compose up --build
-# open http://localhost:8000
+docker compose up --build                      # start everything
+docker compose up --build --scale consumer=3   # scale the consumer group
+# dashboard http://localhost:8000  |  Grafana http://localhost:3000
 ```
 
-Tune load and cadence via environment variables:
+## 13. Limitations and next steps
 
-```
-EVENTS_PER_SECOND=100 FLUSH_INTERVAL_SECONDS=2 docker compose up --build
-```
+- Replace the hand-rolled windowing with **Flink / Spark Structured Streaming**
+  for watermarks, allowed-lateness, and true out-of-order handling at scale.
+- Add a **schema registry** with Avro/Protobuf instead of JSON on the wire.
+- Partition the raw table by time and use **COPY** for higher write throughput.
+- Move analytics reads to a **columnar/OLAP store** (ClickHouse) at scale.
 
-Tear down, including the Postgres volume:
+## 14. Summary
 
-```
-docker compose down -v
-```
-
-## 9. Limitations and next steps
-
-The in-process aggregation is intentionally simple. The natural production
-evolution is:
-
-- Replace the hand-rolled consumer with **Kafka Streams, Apache Flink, or Spark
-  Structured Streaming** for true event-time windowing, watermarks, and
-  horizontal scale.
-- Add a **schema registry** and a binary serialization format.
-- Introduce a **connection pool** and read replicas at the serving tier.
-- Add **observability**: Prometheus metrics for consumer lag and throughput,
-  visualized in Grafana.
-- Move to **exactly-once** delivery with a transactional consumer and idempotent
-  writes.
-
-## 10. Summary
-
-StreamScope is a compact but complete streaming data pipeline: an event
-producer, a Kafka backbone, a stream aggregator, a relational serving store, and
-a live API and dashboard, all containerized and orchestrated so it comes up with
-a single command. It demonstrates the core competencies of streaming data
-engineering: event-driven design, continuous aggregation, sensible data
-modeling, and clean containerized delivery.
+StreamScope is a compact but complete streaming pipeline that demonstrates the
+core competencies of streaming data engineering: event-driven design, event-time
+windowing, effectively exactly-once processing, measured latency and throughput,
+horizontal scale-out, caching, and full observability - all containerized and
+orchestrated so it comes up with a single command.
