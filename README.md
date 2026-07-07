@@ -13,7 +13,13 @@ event-driven architecture: **Apache Kafka** for the event backbone, a scalable
 fronted by a **Redis** cache, a **FastAPI** dashboard, and **Prometheus +
 Grafana** for observability.
 
-![Dashboard preview](docs/images/dashboard.png)
+### [-> Live demo](https://dmitridefreitas-dev.github.io/realtime-streaming-pipeline/)
+
+Watch the dashboard run in your browser - no install, no clone. The demo
+simulates the event stream client-side; the real pipeline produces the same view
+from live Kafka data. (Click the image below.)
+
+[![Dashboard preview](docs/images/dashboard.png)](https://dmitridefreitas-dev.github.io/realtime-streaming-pipeline/)
 
 ---
 
